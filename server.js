@@ -17,6 +17,48 @@ const anthropic = new Anthropic({
   apiKey: process.env.ANTHROPIC_API_KEY,
 });
 
+// Two-tier extraction: fast Sonnet first, escalate to Opus on Low/Medium confidence.
+const EXTRACTION_PRIMARY_MODEL = 'claude-sonnet-4-6';
+const EXTRACTION_ESCALATION_MODEL = 'claude-opus-4-7';
+
+async function runExtraction({ model, system, userContent }) {
+  let response;
+  let retries = 0;
+  const maxRetries = 3;
+
+  while (retries <= maxRetries) {
+    try {
+      response = await anthropic.messages.create({
+        model,
+        max_tokens: 1024,
+        system,
+        messages: [{ role: 'user', content: userContent }],
+      });
+      break;
+    } catch (apiError) {
+      if (apiError.status === 429 && retries < maxRetries) {
+        retries++;
+        const waitTime = Math.pow(2, retries) * 1000;
+        console.log(`Rate limited on ${model}, waiting ${waitTime / 1000}s before retry ${retries}/${maxRetries}`);
+        await new Promise(resolve => setTimeout(resolve, waitTime));
+      } else {
+        throw apiError;
+      }
+    }
+  }
+
+  const content = response.content[0];
+  if (content.type !== 'text') {
+    throw new Error('Unexpected response type');
+  }
+
+  const jsonMatch = content.text.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) {
+    throw new Error('Failed to parse JSON response');
+  }
+  return JSON.parse(jsonMatch[0]);
+}
+
 // Root health check (for Railway)
 app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'bella-api' });
@@ -86,63 +128,35 @@ Rules:
       ? documentText.slice(0, maxDocLength) + '\n\n[Document truncated...]'
       : documentText;
 
-    // Retry with exponential backoff for rate limits
-    let response;
-    let retries = 0;
-    const maxRetries = 3;
+    const system = [
+      {
+        type: 'text',
+        text: EXTRACTION_SYSTEM_PROMPT,
+        cache_control: { type: 'ephemeral' }
+      }
+    ];
+    const userContent = [
+      {
+        type: 'text',
+        text: `Document:\n${truncatedDoc}`,
+        cache_control: { type: 'ephemeral' }
+      },
+      {
+        type: 'text',
+        text: `\n\nExtraction Query: ${columnPrompt}\nExpected Type: ${columnType}\n${typeInstructions}`
+      }
+    ];
 
-    while (retries <= maxRetries) {
+    let parsed = await runExtraction({ model: EXTRACTION_PRIMARY_MODEL, system, userContent });
+
+    if (parsed.confidence === 'Low' || parsed.confidence === 'Medium') {
+      console.log(`Confidence ${parsed.confidence} from ${EXTRACTION_PRIMARY_MODEL}, escalating to ${EXTRACTION_ESCALATION_MODEL}`);
       try {
-response = await anthropic.messages.create({
-          model: 'claude-opus-4-20250514',
-          max_tokens: 1024,
-          system: [
-            {
-              type: 'text',
-              text: EXTRACTION_SYSTEM_PROMPT,
-              cache_control: { type: 'ephemeral' }
-            }
-          ],
-          messages: [{
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: `Document:\n${truncatedDoc}`,
-                cache_control: { type: 'ephemeral' }
-              },
-              {
-                type: 'text',
-                text: `\n\nExtraction Query: ${columnPrompt}\nExpected Type: ${columnType}\n${typeInstructions}`
-              }
-            ]
-          }]
-        });
-        break; // Success, exit retry loop
-      } catch (apiError) {
-        if (apiError.status === 429 && retries < maxRetries) {
-          retries++;
-          const waitTime = Math.pow(2, retries) * 1000; // 2s, 4s, 8s
-          console.log(`Rate limited, waiting ${waitTime/1000}s before retry ${retries}/${maxRetries}`);
-          await new Promise(resolve => setTimeout(resolve, waitTime));
-        } else {
-          throw apiError;
-        }
+        parsed = await runExtraction({ model: EXTRACTION_ESCALATION_MODEL, system, userContent });
+      } catch (escalationErr) {
+        console.warn(`Escalation to ${EXTRACTION_ESCALATION_MODEL} failed, keeping primary result:`, escalationErr.message);
       }
     }
-
-    const content = response.content[0];
-    if (content.type !== 'text') {
-      throw new Error('Unexpected response type');
-    }
-
-    // Parse JSON response
-    const jsonMatch = content.text.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) {
-      throw new Error('Failed to parse JSON response');
-    }
-
-    const parsed = JSON.parse(jsonMatch[0]);
 
     res.json({
       value: parsed.value || 'Not Found',
